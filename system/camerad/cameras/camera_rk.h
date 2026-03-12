@@ -59,6 +59,10 @@ public:
   unique_fd video_fd;
 
   int camera_num;
+  bool rk_zerocopy_requested = false;
+  bool rk_zerocopy_active = false;
+  bool ext_ctrl_supported = true;
+  uint32_t temp_poll_divider = 8;
 
   uint64_t cap_time;
 

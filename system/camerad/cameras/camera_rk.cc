@@ -7,7 +7,9 @@
 #include <cassert>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <string>
 #include <vector>
 
@@ -19,6 +21,7 @@
 #include "media/cam_sync.h"
 #include "third_party/linux/include/v4l2-controls.h"
 #include "common/swaglog.h"
+#include "common/timing.h"
 
 // Special defined
 #define V4L2_CID_X3C_SENSOR_TEMPERATURE (V4L2_CID_USER_BASE + 0x100)
@@ -30,7 +33,16 @@ static const bool env_disable_road = (getenv("DISABLE_ROAD") != nullptr);
 static const bool env_disable_driver = (getenv("DISABLE_DRIVER") != nullptr);
 static const bool env_log_raw_frames = (getenv("LOG_RAW_FRAMES") != nullptr);
 
+static inline bool read_ctrl_fd(int fd, uint32_t id, int *out) {
+  struct v4l2_control c = {};
+  c.id = id;
+  if (ioctl(fd, VIDIOC_G_CTRL, &c) < 0) return false;
+  *out = c.value;
+  return true;
+}
+
 void CameraState::camera_map_bufs(MultiCameraState *s) {
+  int exported_count = 0;
   for (int i = 0; i < FRAME_BUF_COUNT; ++i) {
     memset(&v4l_buf, 0, sizeof(v4l_buf));
     v4l_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -43,16 +55,49 @@ void CameraState::camera_map_bufs(MultiCameraState *s) {
 
     buf.camera_bufs[i].mmap_len = v4l_buf.m.planes[0].length;
     buf.camera_bufs[i].len = v4l_buf.m.planes[0].length;
+    buf.camera_bufs[i].fd = -1;
     buf.camera_bufs[i].addr = mmap(NULL, v4l_buf.m.planes[0].length,
                                   PROT_READ | PROT_WRITE,
                                   MAP_SHARED,
                                   video_fd, v4l_buf.m.planes[0].m.mem_offset);
     assert(buf.camera_bufs[i].addr != MAP_FAILED);
+    buf.camera_bufs[i].init_yuv(buf.rgb_width, buf.rgb_height, buf.rgb_width, (size_t)buf.rgb_width * buf.rgb_height);
+
+    if (rk_zerocopy_requested) {
+      struct v4l2_exportbuffer exp = {};
+      exp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+      exp.index = i;
+      exp.plane = 0;
+      exp.flags = O_CLOEXEC | O_RDWR;
+      if (ioctl(video_fd, VIDIOC_EXPBUF, &exp) == 0) {
+        buf.camera_bufs[i].fd = exp.fd;
+        buf.camera_bufs[i].frame_id_in_buf = false;
+        exported_count++;
+      } else {
+        LOGW("camera %d: VIDIOC_EXPBUF failed idx=%d errno=%d '%s', disabling rk zerocopy",
+             camera_num, i, errno, strerror(errno));
+      }
+    }
+  }
+
+  rk_zerocopy_active = rk_zerocopy_requested && (exported_count == FRAME_BUF_COUNT);
+  if (!rk_zerocopy_active) {
+    for (int i = 0; i < FRAME_BUF_COUNT; ++i) {
+      if (buf.camera_bufs[i].fd >= 0) {
+        close(buf.camera_bufs[i].fd);
+        buf.camera_bufs[i].fd = -1;
+      }
+      buf.camera_bufs[i].frame_id_in_buf = true;
+    }
+  } else {
+    LOGD("camera %d: rk zerocopy enabled with %d exported buffers", camera_num, exported_count);
   }
 }
 
 void CameraState::camera_init(MultiCameraState *s, VisionIpcServer * v, cl_device_id device_id, cl_context ctx, VisionStreamType yuv_type) {
   if (!enabled) return;
+  rk_zerocopy_requested = (getenv("CAMERAD_RK_ZEROCOPY") != nullptr);
+  rk_zerocopy_active = false;
 
   LOGD("camera init %d", camera_num);
 
@@ -75,11 +120,11 @@ void CameraState::camera_init(MultiCameraState *s, VisionIpcServer * v, cl_devic
   req.count = FRAME_BUF_COUNT;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   req.memory = V4L2_MEMORY_MMAP;
-
   assert(ioctl(video_fd, VIDIOC_REQBUFS, &req) >= 0);
 
   buf.init(device_id, ctx, this, v, FRAME_BUF_COUNT, yuv_type);
   camera_map_bufs(s);
+  buf.setupVipcBuffers(rk_zerocopy_active);
 }
 
 void CameraState::camera_open(MultiCameraState *multi_cam_state_, int camera_num_, bool enabled_) {
@@ -110,63 +155,123 @@ void CameraState::camera_open(MultiCameraState *multi_cam_state_, int camera_num
 }
 
 void CameraState::stream_start() {
+  if (!enabled) return;
   // start v4l2 buffer queue
   LOG("-- Start Queueing V4L2 buffers");
   for (int i = 0; i < FRAME_BUF_COUNT; ++i) {
+    memset(&v4l_buf, 0, sizeof(v4l_buf));
+    memset(planes, 0, sizeof(planes));
+    v4l_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    v4l_buf.memory = V4L2_MEMORY_MMAP;
+    v4l_buf.length = 1;
+    v4l_buf.m.planes = planes;
     v4l_buf.index = i;
-    assert(ioctl(video_fd, VIDIOC_QBUF, &v4l_buf) >= 0);
+    if (ioctl(video_fd, VIDIOC_QBUF, &v4l_buf) < 0) {
+      LOGE("camera %d: VIDIOC_QBUF failed during stream start idx=%d errno=%d '%s' (mode=%s)",
+           camera_num, i, errno, strerror(errno), "mmap");
+      enabled = false;
+      return;
+    }
   }
 
   // start streaming
-  assert(ioctl(video_fd, VIDIOC_STREAMON, &fmt.type) >= 0);
+  if (ioctl(video_fd, VIDIOC_STREAMON, &fmt.type) < 0) {
+    LOGE("camera %d: VIDIOC_STREAMON failed errno=%d '%s'", camera_num, errno, strerror(errno));
+    enabled = false;
+  }
 }
 
 void CameraState::dequeue_buf() {
-  // TODO: move to another class
-  ctrl.id = V4L2_CID_EXPOSURE;
-  assert(ioctl(ctrl_fd, VIDIOC_G_CTRL, &ctrl) >= 0);
-  buf.camera_bufs_metadata[v4l_buf.index].integ_lines = ctrl.value;
+  if (!enabled) return;
 
-  // get gain (linear multiplier; 1.0 = no gain). Sensor subdev may not expose gain when AE is done by rkaiq.
-  float gain_val = 1.0f;
-  ctrl.id = V4L2_CID_GAIN;
-  if (ioctl(ctrl_fd, VIDIOC_G_CTRL, &ctrl) >= 0 && ctrl.value > 0) {
-    gain_val = static_cast<float>(ctrl.value);
-  } else {
-    ctrl.id = V4L2_CID_ANALOGUE_GAIN;
-    if (ioctl(ctrl_fd, VIDIOC_G_CTRL, &ctrl) >= 0 && ctrl.value > 0) {
-      // V4L2_CID_ANALOGUE_GAIN is in 1/65536 of gain (65536 = 1x). Some drivers use linear; accept both.
-      gain_val = (ctrl.value >= 65536) ? (ctrl.value / 65536.0f) : static_cast<float>(ctrl.value);
-      if (gain_val < 0.01f) gain_val = 1.0f;
-    } else {
-      static bool gain_warned = false;
-      if (!gain_warned) {
-        gain_warned = true;
-        LOGW("V4L2 gain readback not supported on this subdev (AE likely controlled by rkaiq); logging gain=1.0");
-      }
+  memset(&v4l_buf, 0, sizeof(v4l_buf));
+  memset(planes, 0, sizeof(planes));
+  v4l_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+  v4l_buf.memory = V4L2_MEMORY_MMAP;
+  v4l_buf.length = 1;
+  v4l_buf.m.planes = planes;
+  if (ioctl(video_fd, VIDIOC_DQBUF, &v4l_buf) < 0) {
+    LOGE("camera %d: VIDIOC_DQBUF failed errno=%d '%s'", camera_num, errno, strerror(errno));
+    return;
+  }
+
+  const int idx = v4l_buf.index;
+  FrameMetadata &md = buf.camera_bufs_metadata[idx];
+
+  // Defaults used when control reads are unavailable.
+  md.integ_lines = 0;
+  md.gain = 1.0f;
+  if (md.sensor_temp_c == 0.0f) md.sensor_temp_c = -999.0f;
+
+  int exposure_val = 0, gain_val_raw = 0, analog_gain_val = 0;
+  bool have_exposure = false, have_gain = false, have_analog = false;
+
+  if (ext_ctrl_supported) {
+    struct v4l2_ext_control ext_ctrls[3] = {};
+    struct v4l2_ext_controls ext = {};
+    ext.which = V4L2_CTRL_WHICH_CUR_VAL;
+    ext.count = 3;
+    ext.controls = ext_ctrls;
+    ext_ctrls[0].id = V4L2_CID_EXPOSURE;
+    ext_ctrls[1].id = V4L2_CID_GAIN;
+    ext_ctrls[2].id = V4L2_CID_ANALOGUE_GAIN;
+
+    if (ioctl(ctrl_fd, VIDIOC_G_EXT_CTRLS, &ext) == 0) {
+      exposure_val = ext_ctrls[0].value;
+      gain_val_raw = ext_ctrls[1].value;
+      analog_gain_val = ext_ctrls[2].value;
+      have_exposure = true;
+      have_gain = gain_val_raw > 0;
+      have_analog = analog_gain_val > 0;
+    } else if (errno == EINVAL || errno == ENOTTY) {
+      ext_ctrl_supported = false;
     }
   }
-  buf.camera_bufs_metadata[v4l_buf.index].gain = gain_val;
 
-  // get temperature sensor
-  ctrl.id = V4L2_CID_X3C_SENSOR_TEMPERATURE;
-  if (ioctl(ctrl_fd, VIDIOC_G_CTRL, &ctrl) >= 0) {
-    // temperature is stored as value in centi-degrees (e.g. 3569 = 35.69°C)
-    buf.camera_bufs_metadata[v4l_buf.index].sensor_temp_c = ctrl.value / 100.0f;
-  } else {
-    buf.camera_bufs_metadata[v4l_buf.index].sensor_temp_c = -999.0f;  // mark as invalid
+  if (!ext_ctrl_supported) {
+    have_exposure = read_ctrl_fd(ctrl_fd, V4L2_CID_EXPOSURE, &exposure_val);
+    have_gain = read_ctrl_fd(ctrl_fd, V4L2_CID_GAIN, &gain_val_raw) && gain_val_raw > 0;
+    have_analog = read_ctrl_fd(ctrl_fd, V4L2_CID_ANALOGUE_GAIN, &analog_gain_val) && analog_gain_val > 0;
   }
 
-  assert(ioctl(video_fd, VIDIOC_DQBUF, &v4l_buf) >= 0);
-  // queue the index number of the v4l buffer that has just been populated
-  buf.queue(v4l_buf.index);
+  if (have_exposure) {
+    md.integ_lines = exposure_val;
+  }
+  if (have_gain) {
+    md.gain = static_cast<float>(gain_val_raw);
+  } else if (have_analog) {
+    md.gain = (analog_gain_val >= 65536) ? (analog_gain_val / 65536.0f) : static_cast<float>(analog_gain_val);
+    if (md.gain < 0.01f) md.gain = 1.0f;
+  } else {
+    static bool gain_warned = false;
+    if (!gain_warned) {
+      gain_warned = true;
+      LOGW("V4L2 gain readback not supported on this subdev (AE likely controlled by rkaiq); logging gain=1.0");
+    }
+  }
 
-  buf.camera_bufs_metadata[v4l_buf.index].frame_id = v4l_buf.sequence;
+  // Temperature changes slowly, so avoid paying this ioctl every frame.
+  if (v4l_buf.sequence % temp_poll_divider == 0) {
+    int temp_raw = 0;
+    if (read_ctrl_fd(ctrl_fd, V4L2_CID_X3C_SENSOR_TEMPERATURE, &temp_raw)) {
+      md.sensor_temp_c = temp_raw / 100.0f;
+    } else {
+      md.sensor_temp_c = -999.0f;
+    }
+  }
+
+  md.frame_id = v4l_buf.sequence;
+  md.request_id = v4l_buf.sequence;
   cap_time = static_cast<uint64_t>(v4l_buf.timestamp.tv_sec * 1000000000 + v4l_buf.timestamp.tv_usec * 1000);
-  buf.camera_bufs_metadata[v4l_buf.index].timestamp_sof = cap_time;
-  buf.camera_bufs_metadata[v4l_buf.index].timestamp_eof = cap_time;
-  // immediately queue after dequeing the buffer
-  assert(ioctl(video_fd, VIDIOC_QBUF, &v4l_buf) >= 0);
+  md.timestamp_sof = cap_time;
+  md.timestamp_eof = cap_time;
+
+  buf.queue(idx);
+
+  if (ioctl(video_fd, VIDIOC_QBUF, &v4l_buf) < 0) {
+    LOGE("camera %d: VIDIOC_QBUF failed post-dequeue errno=%d '%s'", camera_num, errno, strerror(errno));
+    return;
+  }
 }
 
 void cameras_init(VisionIpcServer *v, MultiCameraState *s, cl_device_id device_id, cl_context ctx) {
@@ -192,7 +297,11 @@ void CameraState::camera_close() {
   // stop devices
   LOG("-- Stop devices %d", camera_num);
 
-  for(int i = 0; i < FRAME_BUF_COUNT; i++) {
+  for (int i = 0; i < FRAME_BUF_COUNT; i++) {
+    if (buf.camera_bufs[i].fd >= 0) {
+      close(buf.camera_bufs[i].fd);
+      buf.camera_bufs[i].fd = -1;
+    }
     munmap(buf.camera_bufs[i].addr, buf.camera_bufs[i].mmap_len);
   }
 

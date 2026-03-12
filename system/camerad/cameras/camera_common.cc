@@ -1,12 +1,18 @@
 #include "system/camerad/cameras/camera_common.h"
 
 #include <cassert>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
-#include <iostream>
+#include <queue>
 
 #include <jpeglib.h>
+#include "third_party/libyuv/include/libyuv.h"
+#include "rga/rga.h"
+#include "rga/im2d.h"
 
 #include "cereal/messaging/messaging.h"
 #include "common/clutil.h"
@@ -18,9 +24,34 @@
 
 ExitHandler do_exit;
 
-static void publish_thumbnail(PubMaster *pm, CameraBuf *buf);
+static const int env_queue_depth = getenv("CAMERAD_QUEUE_DEPTH") ? std::max(1, atoi(getenv("CAMERAD_QUEUE_DEPTH"))) : 2;
+
+struct ThumbnailJob {
+  uint32_t frame_id = 0;
+  uint64_t timestamp_eof = 0;
+  int width = 0;
+  int height = 0;
+  int stride = 0;
+  std::vector<uint8_t> nv12;
+};
+
+static void publish_thumbnail(PubMaster *pm, const ThumbnailJob &job);
+
+static bool resize_nv12_with_rga(const uint8_t *src_nv12, int src_w, int src_h, int src_stride,
+                                 uint8_t *dst_nv12, int dst_w, int dst_h, int dst_stride) {
+  (void)src_stride;
+  (void)dst_stride;
+  if (!src_nv12 || !dst_nv12) return false;
+  rga_buffer_t src = wrapbuffer_virtualaddr(const_cast<uint8_t *>(src_nv12), src_w, src_h, RK_FORMAT_YCbCr_420_SP);
+  rga_buffer_t dst = wrapbuffer_virtualaddr(dst_nv12, dst_w, dst_h, RK_FORMAT_YCbCr_420_SP);
+  int ret = imresize(src, dst, (double)dst_w / src_w, (double)dst_h / src_h, IM_SYNC);
+  return ret >= 0;
+}
 
 void CameraBuf::init(cl_device_id device_id, cl_context context, CameraState *s, VisionIpcServer * v, int frame_cnt, VisionStreamType type) {
+  (void)device_id;
+  (void)context;
+  (void)s;
   vipc_server = v;
   stream_type = type;
   frame_buf_count = frame_cnt;
@@ -34,19 +65,42 @@ void CameraBuf::init(cl_device_id device_id, cl_context context, CameraState *s,
   nv12_frame_size = (rgb_width * rgb_height * 3)/2;
   camera_bufs = std::make_unique<VisionBuf[]>(frame_buf_count);
   camera_bufs_metadata = std::make_unique<FrameMetadata[]>(frame_buf_count);
+  configure_queue_depth((size_t)env_queue_depth);
+
+  int nv12_width = rgb_width;
+  int nv12_height = rgb_height;
+  size_t nv12_size = nv12_frame_size;
+  size_t nv12_uv_offset = nv12_width * nv12_height;
+  (void)nv12_size;
+  (void)nv12_uv_offset;
+  vipc_buffers_ready = false;
+  use_external_zerocopy = false;
+}
+
+void CameraBuf::setupVipcBuffers(bool use_external) {
+  if (vipc_buffers_ready) return;
+  use_external_zerocopy = use_external;
 
   int nv12_width = rgb_width;
   int nv12_height = rgb_height;
   size_t nv12_size = nv12_frame_size;
   size_t nv12_uv_offset = nv12_width * nv12_height;
 
-  for (int i = 0; i < frame_buf_count; i++) {
-    camera_bufs[i].allocate(nv12_frame_size);
+  if (use_external_zerocopy) {
+    std::vector<VisionBuf *> ext_buffers;
+    ext_buffers.reserve(frame_buf_count);
+    for (int i = 0; i < frame_buf_count; ++i) {
+      camera_bufs[i].type = stream_type;
+      camera_bufs[i].idx = i;
+      ext_buffers.push_back(&camera_bufs[i]);
+    }
+    vipc_server->register_external_buffers(stream_type, ext_buffers);
+    LOGD("registered %d external v4l2 dmabuf buffers for stream %d", frame_buf_count, stream_type);
+  } else {
+    vipc_server->create_buffers_with_sizes(stream_type, YUV_BUFFER_COUNT, rgb_width, rgb_height, nv12_size, nv12_width, nv12_uv_offset);
+    LOGD("created %d YUV vipc buffers with size %dx%d", YUV_BUFFER_COUNT, nv12_width, nv12_height);
   }
-  LOGD("allocated %d buffers", frame_buf_count);
-
-  vipc_server->create_buffers_with_sizes(stream_type, YUV_BUFFER_COUNT, rgb_width, rgb_height, nv12_size, nv12_width, nv12_uv_offset);
-  LOGD("created %d YUV vipc buffers with size %dx%d", YUV_BUFFER_COUNT, nv12_width, nv12_height);
+  vipc_buffers_ready = true;
 }
 
 CameraBuf::~CameraBuf() {
@@ -55,7 +109,14 @@ CameraBuf::~CameraBuf() {
 
 bool CameraBuf::acquire() {
   int idx;
-  if (!safe_queue.try_pop(idx, 100)) return false;
+  {
+    std::unique_lock lk(queue_mtx);
+    if (!queue_cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return !frame_idx_queue.empty(); })) {
+      return false;
+    }
+    idx = frame_idx_queue.front();
+    frame_idx_queue.pop_front();
+  }
   cur_buf_idx = idx;
   cur_frame_data = camera_bufs_metadata[idx];
   sendFrameToVipc();
@@ -65,15 +126,19 @@ bool CameraBuf::acquire() {
 void CameraBuf::sendFrameToVipc() {
   assert(cur_buf_idx >=0 && cur_buf_idx < frame_buf_count);
 
-  cur_yuv_buf = vipc_server->get_buffer(stream_type);
   cur_camera_buf = &camera_bufs[cur_buf_idx];
-
-  memcpy(cur_yuv_buf->addr, cur_camera_buf->addr, nv12_frame_size);
+  if (use_external_zerocopy) {
+    cur_yuv_buf = cur_camera_buf;
+  } else {
+    cur_yuv_buf = vipc_server->get_buffer(stream_type);
+    memcpy(cur_yuv_buf->addr, cur_camera_buf->addr, nv12_frame_size);
+  }
 
   VisionIpcBufExtra extra = {
-    cur_frame_data.frame_id,
-    cur_frame_data.timestamp_sof,
-    cur_frame_data.timestamp_eof,
+    .frame_id = cur_frame_data.frame_id,
+    .timestamp_sof = cur_frame_data.timestamp_sof,
+    .timestamp_eof = cur_frame_data.timestamp_eof,
+    .valid = !use_external_zerocopy,  // valid indicates whether frame_id is readable from shared buffer payload.
   };
 
   cur_yuv_buf->set_frame_id(cur_frame_data.frame_id);
@@ -81,7 +146,21 @@ void CameraBuf::sendFrameToVipc() {
 }
 
 void CameraBuf::queue(size_t buf_idx) {
-  safe_queue.push(buf_idx);
+  {
+    std::lock_guard lk(queue_mtx);
+    if (frame_idx_queue.size() >= max_queue_depth) {
+      frame_idx_queue.pop_front();
+      dropped_queue_frames++;
+    }
+    frame_idx_queue.push_back((int)buf_idx);
+    max_observed_queue_depth = std::max(max_observed_queue_depth, frame_idx_queue.size());
+  }
+  queue_cv.notify_one();
+}
+
+void CameraBuf::configure_queue_depth(size_t depth) {
+  std::lock_guard lk(queue_mtx);
+  max_queue_depth = std::max<size_t>(1, depth);
 }
 
 // common functions
@@ -142,6 +221,95 @@ float calculate_exposure_value(const CameraBuf *b, Rect ae_xywh, int x_skip, int
   return lum_med / 256.0;
 }
 
+class ThumbnailWorker {
+public:
+  void start(PubMaster *pm_) {
+    std::lock_guard lk(mtx);
+    pm = pm_;
+    if (running) return;
+    running = true;
+    worker = std::thread(&ThumbnailWorker::run, this);
+  }
+
+  void stop() {
+    {
+      std::lock_guard lk(mtx);
+      running = false;
+    }
+    cv.notify_all();
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+
+  void enqueue(const CameraBuf *buf) {
+    if (!pm || !buf || !buf->cur_yuv_buf) return;
+    const VisionBuf *vb = buf->cur_yuv_buf;
+    if (!vb->y || !vb->uv) return;
+
+    ThumbnailJob job;
+    job.frame_id = buf->cur_frame_data.frame_id;
+    job.timestamp_eof = buf->cur_frame_data.timestamp_eof;
+    job.width = (int)vb->width;
+    job.height = (int)vb->height;
+    job.stride = (int)vb->stride;
+    // Keep stride-aware backing so SIMD path can safely read padded rows.
+    const size_t nv12_bytes = (size_t)job.stride * job.height * 3 / 2;
+    job.nv12.resize(nv12_bytes);
+    memcpy(job.nv12.data(), vb->addr, job.nv12.size());
+
+    {
+      std::lock_guard lk(mtx);
+      if (jobs.size() >= 2) {
+        jobs.pop();
+      }
+      jobs.push(std::move(job));
+    }
+    cv.notify_one();
+  }
+
+private:
+  void run() {
+    util::set_thread_name("CamThumbnail");
+    while (true) {
+      ThumbnailJob job;
+      PubMaster *local_pm = nullptr;
+      {
+        std::unique_lock lk(mtx);
+        cv.wait(lk, [this] { return !running || !jobs.empty(); });
+        if (!running && jobs.empty()) {
+          return;
+        }
+        job = std::move(jobs.front());
+        jobs.pop();
+        local_pm = pm;
+      }
+      publish_thumbnail(local_pm, job);
+    }
+  }
+
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::queue<ThumbnailJob> jobs;
+  std::thread worker;
+  PubMaster *pm = nullptr;
+  bool running = false;
+};
+
+static ThumbnailWorker g_thumbnail_worker;
+
+void start_thumbnail_worker(PubMaster *pm) {
+  g_thumbnail_worker.start(pm);
+}
+
+void stop_thumbnail_worker() {
+  g_thumbnail_worker.stop();
+}
+
+void enqueue_thumbnail(const CameraBuf *buf) {
+  g_thumbnail_worker.enqueue(buf);
+}
+
 void *processing_thread(MultiCameraState *cameras, CameraState *cs, process_thread_cb callback) {
   const char *thread_name = nullptr;
   if (cs == &cameras->road_cam) {
@@ -160,8 +328,7 @@ void *processing_thread(MultiCameraState *cameras, CameraState *cs, process_thre
     callback(cameras, cs, cnt);
 
     if (cs == &(cameras->road_cam) && cameras->pm && cnt % 100 == 3) {
-      // this takes 10ms???
-      publish_thumbnail(cameras->pm, &(cs->buf));
+      enqueue_thumbnail(&(cs->buf));
     }
     ++cnt;
   }
@@ -173,36 +340,35 @@ std::thread start_process_thread(MultiCameraState *cameras, CameraState *cs, pro
 }
 
 // Publish road camera thumbnail for app preview (same format as loggerd's JpegEncoder)
-static void publish_thumbnail(PubMaster *pm, CameraBuf *buf) {
-  VisionBuf *vb = buf->cur_yuv_buf;
-  if (!vb || !vb->y || !vb->uv) return;
-
+static void publish_thumbnail(PubMaster *pm, const ThumbnailJob &job) {
+  if (!pm || job.nv12.empty()) return;
   const int tw = 480, th = 240;  // thumbnail size (width/4, height/4 for 1920x1200)
-  const int w = (int)vb->width, h = (int)vb->height, stride = (int)vb->stride;
+  const int w = job.width, h = job.height, stride = job.stride;
   if (w < tw || h < th) return;
 
-  int downscale = w / tw;
-  if (downscale * th != h) return;
+  // RGA-only path: resize NV12 to thumbnail, then convert thumbnail NV12 -> I420.
+  std::vector<uint8_t> src_thumb_nv12((size_t)tw * th * 3 / 2);
+  if (!resize_nv12_with_rga(job.nv12.data(), w, h, stride, src_thumb_nv12.data(), tw, th, tw)) {
+    static bool rga_warned = false;
+    if (!rga_warned) {
+      rga_warned = true;
+      LOGW("thumbnail RGA resize failed; dropping thumbnail frame");
+    }
+    return;
+  }
 
-  // NV12 -> YUV420 planes for JPEG (16-line aligned for jpeg_write_raw_data)
   const size_t y_size = (size_t)tw * ((th + 15) & ~15);
   const size_t uv_size = y_size / 4;
   std::vector<uint8_t> y_plane(y_size), u_plane(uv_size), v_plane(uv_size);
-  uint8_t *y_addr = vb->y, *uv_addr = vb->uv;
-
-  for (int hy = 0; hy < th / 2; hy++) {
-    for (int hx = 0; hx < tw / 2; hx++) {
-      int ix = hx * downscale + (downscale - 1) / 2;
-      int iy = hy * downscale + (downscale - 1) / 2;
-      int oy = (hy * 2 + 0) * tw, oy1 = (hy * 2 + 1) * tw;
-      y_plane[oy + (hx * 2 + 0)] = y_addr[(iy * 2 + 0) * stride + ix * 2 + 0];
-      y_plane[oy + (hx * 2 + 1)] = y_addr[(iy * 2 + 0) * stride + ix * 2 + 1];
-      y_plane[oy1 + (hx * 2 + 0)] = y_addr[(iy * 2 + 1) * stride + ix * 2 + 0];
-      y_plane[oy1 + (hx * 2 + 1)] = y_addr[(iy * 2 + 1) * stride + ix * 2 + 1];
-      u_plane[hy * (tw / 2) + hx] = uv_addr[iy * stride + ix * 2 + 0];
-      v_plane[hy * (tw / 2) + hx] = uv_addr[iy * stride + ix * 2 + 1];
-    }
-  }
+  const uint8_t *ty = src_thumb_nv12.data();
+  const uint8_t *tuv = ty + (size_t)tw * th;
+  int cvt_small = libyuv::NV12ToI420(ty, tw,
+                                     tuv, tw,
+                                     y_plane.data(), tw,
+                                     u_plane.data(), tw / 2,
+                                     v_plane.data(), tw / 2,
+                                     tw, th);
+  if (cvt_small != 0) return;
 
   unsigned char *out_buffer = nullptr;
   unsigned long out_size = 0;
@@ -247,8 +413,8 @@ static void publish_thumbnail(PubMaster *pm, CameraBuf *buf) {
 
   MessageBuilder msg;
   auto ev = msg.initEvent().initThumbnail();
-  ev.setFrameId(buf->cur_frame_data.frame_id);
-  ev.setTimestampEof(buf->cur_frame_data.timestamp_eof);
+  ev.setFrameId(job.frame_id);
+  ev.setTimestampEof(job.timestamp_eof);
   ev.setThumbnail(kj::arrayPtr(reinterpret_cast<const uint8_t *>(out_buffer), out_size));
   pm->send("thumbnail", msg);
 
@@ -286,10 +452,12 @@ void camerad_thread() {
 
     cameras_open(&cameras);
     cameras_init(&vipc_server, &cameras, device_id, context);
+    start_thumbnail_worker(cameras.pm);
 
     vipc_server.start_listener();
 
     cameras_run(&cameras);
+    stop_thumbnail_worker();
   }
   if (context) {
     CL_CHECK(clReleaseContext(context));

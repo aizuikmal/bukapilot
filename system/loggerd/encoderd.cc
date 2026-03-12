@@ -17,7 +17,7 @@
 #endif
 
 ExitHandler do_exit;
-constexpr int ENCODER_VIPC_STALL_TIMEOUT_MS = 300;
+constexpr int ENCODER_VIPC_STALL_TIMEOUT_MS = 1000;
 constexpr int ENCODER_OUTPUT_STALL_TIMEOUT_MS = 1000;
 constexpr int ENCODER_REOPEN_FAILURE_THRESHOLD = 10;
 constexpr int ENCODER_RECONNECT_BACKOFF_MS = 50;
@@ -118,17 +118,23 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
   std::unique_ptr<JpegEncoder> jpeg_encoder;
 
   int cur_seg = 0;
+  size_t input_width = 0;
+  size_t input_height = 0;
 
-  auto close_and_reset_encoders = [&]() {
+  auto close_and_reset_encoders = [&](bool clear_instances) {
     for (auto &e : encoders) {
       e->encoder_close();
     }
-    encoders.clear();
-    encode_failure_counts.clear();
-    encode_failure_burst_counts.clear();
-    encode_failure_last_log_tms.clear();
-    jpeg_encoder.reset();
-    cur_seg = 0;
+    if (clear_instances) {
+      encoders.clear();
+      encode_failure_counts.clear();
+      encode_failure_burst_counts.clear();
+      encode_failure_last_log_tms.clear();
+      jpeg_encoder.reset();
+      cur_seg = 0;
+      input_width = 0;
+      input_height = 0;
+    }
     reset_sync_for_camera(s, cam_info.stream_type);
   };
 
@@ -146,19 +152,28 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       continue;
     }
 
-    // Always start with a clean encoder state after (re)connect.
-    close_and_reset_encoders();
+    reset_sync_for_camera(s, cam_info.stream_type);
 
-    // init encoders
+    const VisionBuf &buf_info = vipc_client.buffers[0];
+    LOGW("encoder %s init %zux%zu", cam_info.thread_name, buf_info.width, buf_info.height);
+    if (buf_info.width == 0 || buf_info.height == 0) {
+      LOGE("encoder %s got invalid buffer dimensions %zux%zu, reconnecting",
+           cam_info.thread_name, buf_info.width, buf_info.height);
+      util::sleep_for(ENCODER_RECONNECT_BACKOFF_MS);
+      continue;
+    }
+
+    // If camerad stream format changes, recreate encoder objects.
+    if (!encoders.empty() && (buf_info.width != input_width || buf_info.height != input_height)) {
+      LOGW("encoder %s stream dimensions changed %zux%zu -> %zux%zu, recreating encoders",
+           cam_info.thread_name, input_width, input_height, buf_info.width, buf_info.height);
+      close_and_reset_encoders(true);
+    }
+
+    // init encoders once and keep segment counters across vipc reconnects
     if (encoders.empty()) {
-      const VisionBuf &buf_info = vipc_client.buffers[0];
-      LOGW("encoder %s init %zux%zu", cam_info.thread_name, buf_info.width, buf_info.height);
-      if (buf_info.width == 0 || buf_info.height == 0) {
-        LOGE("encoder %s got invalid buffer dimensions %zux%zu, reconnecting",
-             cam_info.thread_name, buf_info.width, buf_info.height);
-        break;
-      }
-
+      input_width = buf_info.width;
+      input_height = buf_info.height;
       for (const auto &encoder_info : cam_info.encoder_infos) {
         auto &e = encoders.emplace_back(new Encoder(encoder_info, buf_info.width, buf_info.height));
         e->encoder_open();
@@ -170,6 +185,12 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       // Only one thumbnail can be generated per camera stream
       if (auto thumbnail_name = cam_info.encoder_infos[0].thumbnail_name) {
         jpeg_encoder = std::make_unique<JpegEncoder>(thumbnail_name, buf_info.width / 4, buf_info.height / 4);
+      }
+    } else {
+      // Do not reopen on transient vipc reconnect; preserve segment continuity.
+      for (size_t i = 0; i < encode_failure_counts.size(); ++i) {
+        encode_failure_counts[i] = 0;
+        encode_failure_burst_counts[i] = 0;
       }
     }
 
@@ -197,8 +218,8 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       }
       last_frame_seen_tms = millis_since_boot();
 
-      // detect loop around and drop the frames
-      if (buf->get_frame_id() != extra.frame_id) {
+      // detect loop around and drop frames when buffer embeds frame_id.
+      if (extra.valid && buf->get_frame_id() != extra.frame_id) {
         if (!lagging) {
           LOGE("encoder %s lag  buffer id: %" PRIu64 " extra id: %d", cam_info.thread_name, buf->get_frame_id(), extra.frame_id);
           lagging = true;
@@ -278,11 +299,12 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       }
     }
 
-    close_and_reset_encoders();
+    // Keep encoders open across reconnects to avoid segment-number resets.
     if (!do_exit) {
       util::sleep_for(ENCODER_RECONNECT_BACKOFF_MS);
     }
   }
+  close_and_reset_encoders(true);
 }
 
 template <size_t N>
