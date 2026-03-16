@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <inttypes.h>
+#include <algorithm>
+#include <limits>
 
 #define __STDC_CONSTANT_MACROS
 
@@ -170,6 +173,11 @@ void MppEncoder::encoder_open(const char* path) {
 
     pending_extras.clear();
     import_fallback_logged = false;
+    zero_copy_import_failures = 0;
+    seen_first_enqueued = false;
+    seen_first_published = false;
+    drop_overflow_count = 0;
+    drop_non_monotonic_count = 0;
     is_open = true;
     segment_num++;
     counter = 0;
@@ -178,8 +186,14 @@ void MppEncoder::encoder_open(const char* path) {
 
 void MppEncoder::encoder_close() {
     if (is_open && mpp_ctx != nullptr && mpp_mpi != nullptr && !pending_extras.empty()) {
-      // Try to flush queued packets before tearing down the context.
-      (void)drain_packets(false);
+      if (flush_pending_on_close) {
+        // Normal close path: flush queued packets before teardown.
+        (void)drain_packets(false);
+      } else {
+        // Recovery/resync path: discard stale packets to avoid cross-segment backlog.
+        LOGW("dropping %zu pending encoded packets on forced close", pending_extras.size());
+        pending_extras.clear();
+      }
     }
     for (auto &[fd, buf] : imported_buffers) {
       if (buf != nullptr) {
@@ -215,8 +229,19 @@ void MppEncoder::encoder_close() {
     }
     pending_extras.clear();
     import_fallback_logged = false;
+    zero_copy_import_failures = 0;
     output_timeout_non_block = false;
+    seen_first_enqueued = false;
+    seen_first_published = false;
     is_open = false;
+}
+
+void MppEncoder::set_segment_num(int segment_num_in) {
+    segment_num = segment_num_in;
+}
+
+void MppEncoder::set_flush_pending_on_close(bool flush_pending) {
+    flush_pending_on_close = flush_pending;
 }
 
 MppBuffer MppEncoder::acquire_frame_buffer() {
@@ -236,6 +261,30 @@ int MppEncoder::encode_frame(VisionBuf* buf, VisionIpcBufExtra *extra) {
       return -1;
     }
 
+    if (seen_first_enqueued && extra->frame_id <= last_enqueued_frame_id) {
+      drop_non_monotonic_count++;
+      if ((drop_non_monotonic_count % 100) == 1) {
+        LOGW("dropping non-monotonic frame_id=%u last=%u drops=%" PRIu64,
+             extra->frame_id, last_enqueued_frame_id, drop_non_monotonic_count);
+      }
+      return -2;
+    }
+    last_enqueued_frame_id = extra->frame_id;
+    seen_first_enqueued = true;
+
+    // Deterministic KA2 policy: never allow in-flight backlog to grow without bound.
+    if (pending_extras.size() >= PENDING_EXTRAS_MAX_INFLIGHT) {
+      (void)drain_packets(false, DRAIN_BUDGET_PER_FRAME);
+    }
+    if (pending_extras.size() >= PENDING_EXTRAS_MAX_INFLIGHT) {
+      drop_overflow_count++;
+      if ((drop_overflow_count % 100) == 1) {
+        LOGW("dropping frame before submit: in_flight=%zu drops=%" PRIu64,
+             pending_extras.size(), drop_overflow_count);
+      }
+      return -2;
+    }
+
     if (use_zero_copy) {
       auto it = imported_buffers.find(buf->fd);
       if (it == imported_buffers.end()) {
@@ -243,11 +292,28 @@ int MppEncoder::encode_frame(VisionBuf* buf, VisionIpcBufExtra *extra) {
         MppBufferInfo info = {};
         info.type = MPP_BUFFER_TYPE_EXT_DMA;
         info.fd = buf->fd;
-        info.size = frame_buf_size;
-        info.ptr = buf->addr;
-        if (mpp_buffer_import(&imported, &info) != MPP_OK) {
+        info.size = std::max(frame_buf_size, buf->len);
+        // Most RK MPP builds accept fd/size for EXT_DMA imports; pointer can fail with some allocators.
+        MPP_RET import_ret = mpp_buffer_import(&imported, &info);
+        if (import_ret != MPP_OK) {
+          // Retry once with pointer attached for compatibility with kernels requiring userspace mapping.
+          info.ptr = buf->addr;
+          import_ret = mpp_buffer_import(&imported, &info);
+        }
+
+        if (import_ret == MPP_OK) {
+          imported_buffers.emplace(buf->fd, imported);
+          mpp_buf = imported;
+        }
+      } else {
+        mpp_buf = it->second;
+      }
+
+      if (mpp_buf == nullptr) {
+        zero_copy_import_failures++;
+        if (zero_copy_import_failures >= 64) {
           if (!import_fallback_logged) {
-            LOGW("mpp_buffer_import failed, falling back to copy path");
+            LOGW("mpp zero-copy import repeatedly failed (%u), falling back to copy path", zero_copy_import_failures);
             import_fallback_logged = true;
           }
           use_zero_copy = false;
@@ -264,12 +330,9 @@ int MppEncoder::encode_frame(VisionBuf* buf, VisionIpcBufExtra *extra) {
             }
             frame_buffer_idx = 0;
           }
-        } else {
-          imported_buffers.emplace(buf->fd, imported);
-          mpp_buf = imported;
         }
       } else {
-        mpp_buf = it->second;
+        zero_copy_import_failures = 0;
       }
     }
 
@@ -300,16 +363,30 @@ int MppEncoder::encode_frame(VisionBuf* buf, VisionIpcBufExtra *extra) {
       return -1;
     }
     pending_extras.push_back(*extra);
-    if (drain_packets(output_timeout_non_block) < 0) {
+    if (drain_packets(output_timeout_non_block, DRAIN_BUDGET_PER_FRAME) < 0) {
       mpp_buf = nullptr;
       return -1;
+    }
+    if (pending_extras.size() >= PENDING_EXTRAS_MAX_INFLIGHT) {
+      (void)drain_packets(false, DRAIN_BUDGET_PER_FRAME);
+      if (pending_extras.size() >= PENDING_EXTRAS_MAX_INFLIGHT) {
+        // Determinism-first: signal dropped frame, do not let queue depth explode.
+        drop_overflow_count++;
+        if ((drop_overflow_count % 100) == 1) {
+          LOGW("mpp backlog saturated after submit (%zu), drop_count=%" PRIu64,
+               pending_extras.size(), drop_overflow_count);
+        }
+        mpp_buf = nullptr;
+        return -2;
+      }
     }
     mpp_buf = nullptr;
     return 1;
 }
 
-int MppEncoder::drain_packets(bool non_block) {
-    while (!pending_extras.empty()) {
+int MppEncoder::drain_packets(bool non_block, size_t max_packets) {
+    size_t drained = 0;
+    while (!pending_extras.empty() && drained < max_packets) {
       if (non_block) {
         MPP_RET poll_ret = mpp_mpi->poll(mpp_ctx, MPP_PORT_OUTPUT, MPP_POLL_NON_BLOCK);
         if (poll_ret != MPP_OK) break;
@@ -321,6 +398,18 @@ int MppEncoder::drain_packets(bool non_block) {
 
       VisionIpcBufExtra extra = pending_extras.front();
       pending_extras.pop_front();
+      if (seen_first_published && extra.frame_id <= last_published_frame_id) {
+        drop_non_monotonic_count++;
+        if ((drop_non_monotonic_count % 100) == 1) {
+          LOGW("dropping non-monotonic publish frame_id=%u last=%u drops=%" PRIu64,
+               extra.frame_id, last_published_frame_id, drop_non_monotonic_count);
+        }
+        mpp_packet_deinit(&packet);
+        packet = nullptr;
+        continue;
+      }
+      last_published_frame_id = extra.frame_id;
+      seen_first_published = true;
       uint8_t *pkt = (uint8_t*)mpp_packet_get_pos(packet);
       size_t pkt_size = mpp_packet_get_length(packet);
 
@@ -336,6 +425,7 @@ int MppEncoder::drain_packets(bool non_block) {
 
       mpp_packet_deinit(&packet);
       packet = nullptr;
+      drained++;
     }
     return 0;
 }
