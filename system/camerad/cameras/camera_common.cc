@@ -235,6 +235,7 @@ public:
     {
       std::lock_guard lk(mtx);
       running = false;
+      pm = nullptr;
     }
     cv.notify_all();
     if (worker.joinable()) {
@@ -243,7 +244,7 @@ public:
   }
 
   void enqueue(const CameraBuf *buf) {
-    if (!pm || !buf || !buf->cur_yuv_buf) return;
+    if (!buf || !buf->cur_yuv_buf) return;
     const VisionBuf *vb = buf->cur_yuv_buf;
     if (!vb->y || !vb->uv) return;
 
@@ -260,6 +261,7 @@ public:
 
     {
       std::lock_guard lk(mtx);
+      if (!running || pm == nullptr) return;
       if (jobs.size() >= 2) {
         jobs.pop();
       }
@@ -284,7 +286,9 @@ private:
         jobs.pop();
         local_pm = pm;
       }
-      publish_thumbnail(local_pm, job);
+      if (local_pm != nullptr) {
+        publish_thumbnail(local_pm, job);
+      }
     }
   }
 
@@ -457,7 +461,6 @@ void camerad_thread() {
     vipc_server.start_listener();
 
     cameras_run(&cameras);
-    stop_thumbnail_worker();
   }
   if (context) {
     CL_CHECK(clReleaseContext(context));

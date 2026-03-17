@@ -297,16 +297,33 @@ void CameraState::camera_close() {
   // stop devices
   LOG("-- Stop devices %d", camera_num);
 
-  for (int i = 0; i < FRAME_BUF_COUNT; i++) {
-    if (buf.camera_bufs[i].fd >= 0) {
-      close(buf.camera_bufs[i].fd);
-      buf.camera_bufs[i].fd = -1;
+  if (buf.camera_bufs) {
+    for (int i = 0; i < FRAME_BUF_COUNT; i++) {
+      if (buf.camera_bufs[i].fd >= 0) {
+        close(buf.camera_bufs[i].fd);
+        buf.camera_bufs[i].fd = -1;
+      }
+      if (buf.camera_bufs[i].addr != nullptr && buf.camera_bufs[i].addr != MAP_FAILED && buf.camera_bufs[i].mmap_len > 0) {
+        munmap(buf.camera_bufs[i].addr, buf.camera_bufs[i].mmap_len);
+        buf.camera_bufs[i].addr = nullptr;
+        buf.camera_bufs[i].mmap_len = 0;
+      }
     }
-    munmap(buf.camera_bufs[i].addr, buf.camera_bufs[i].mmap_len);
   }
 
-  close(ctrl_fd);
-  close(video_fd);
+  // unique_fd does not auto-invalidate on manual close; clear fd_ to avoid double-close.
+  if (ctrl_fd.fd_ >= 0) {
+    close(ctrl_fd.fd_);
+    ctrl_fd.fd_ = -1;
+  }
+  if (video_fd.fd_ >= 0) {
+    close(video_fd.fd_);
+    video_fd.fd_ = -1;
+  }
+  if (csiphy_fd.fd_ >= 0) {
+    close(csiphy_fd.fd_);
+    csiphy_fd.fd_ = -1;
+  }
 
   LOGD("destroyed session %d", camera_num);
 }
@@ -432,6 +449,8 @@ void cameras_run(MultiCameraState *s) {
 
   for (auto &t : threads) t.join();
 
+  // Stop thumbnail worker before cameras_close() destroys PubMaster.
+  stop_thumbnail_worker();
   cameras_close(s);
 }
 
