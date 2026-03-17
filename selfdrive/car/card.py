@@ -208,6 +208,7 @@ class Car:
     co_send = messaging.new_message('carOutput')
     co_send.valid = self.sm.all_checks(['carControl'])
     co_send.carOutput.actuatorsOutput = self.last_actuators_output
+    co_send.carOutput.stockLongitudinalContributing = bool(getattr(self.CI.CC, "stock_longitudinal_contributing", False))
     self.pm.send('carOutput', co_send)
 
     # kick off controlsd step while we actuate the latest carControl packet
