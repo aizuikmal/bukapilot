@@ -265,9 +265,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       }
 
       // Only one thumbnail can be generated per camera stream
-      if (auto thumbnail_name = cam_info.encoder_infos[0].thumbnail_name) {
-        jpeg_encoder = std::make_unique<JpegEncoder>(thumbnail_name, buf_info.width / 4, buf_info.height / 4);
-      }
+      // Thumbnail publishing is owned by camerad; encoderd never publishes thumbnail.
     } else {
       // Do not reopen on transient vipc reconnect; preserve segment continuity.
       for (size_t i = 0; i < encode_failure_counts.size(); ++i) {
@@ -378,15 +376,19 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
               last_loggerd_segment = loggerd_segment;
             }
             if (loggerd_segment > cur_seg) {
-              // Guard against stale/out-of-band Params updates from another loggerd context.
-              const int64_t frame_delta = (int64_t)extra.frame_id - (int64_t)s->start_frame_id.load();
-              const int max_plausible_seg = frame_delta >= 0 ? (int)(frame_delta / frames_per_seg) : 0;
-              if (loggerd_segment > (max_plausible_seg + 1)) {
-                LOGW("encoder %s ignoring implausible LoggerdSegment %d (cur=%d plausible<=%d frame=%u start=%u)",
-                     cam_info.thread_name, loggerd_segment, cur_seg, max_plausible_seg + 1,
-                     extra.frame_id, (uint32_t)s->start_frame_id.load());
-                last_segment_sync_tms = sync_now_tms;
-                continue;
+              // In deterministic KA2 mode, loggerd is authoritative by design.
+              // Frame-id based plausibility can under-estimate segment progress when frames are dropped.
+              if (!deterministic_mode) {
+                // Guard against stale/out-of-band Params updates from another loggerd context.
+                const int64_t frame_delta = (int64_t)extra.frame_id - (int64_t)s->start_frame_id.load();
+                const int max_plausible_seg = frame_delta >= 0 ? (int)(frame_delta / frames_per_seg) : 0;
+                if (loggerd_segment > (max_plausible_seg + 1)) {
+                  LOGW("encoder %s ignoring implausible LoggerdSegment %d (cur=%d plausible<=%d frame=%u start=%u)",
+                       cam_info.thread_name, loggerd_segment, cur_seg, max_plausible_seg + 1,
+                       extra.frame_id, (uint32_t)s->start_frame_id.load());
+                  last_segment_sync_tms = sync_now_tms;
+                  continue;
+                }
               }
               int observed_target = s->forced_segment_target.load();
               while (loggerd_segment > observed_target &&
