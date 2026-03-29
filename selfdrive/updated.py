@@ -418,6 +418,7 @@ class Updater:
 
 
 def main() -> None:
+  exit(0)
   params = Params()
 
   if params.get_bool("DisableUpdates"):
